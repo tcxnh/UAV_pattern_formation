@@ -14,6 +14,7 @@ Predefined shapes  (boundary ID → name):
   0 – Heart   (original)
   1 – Sphere
   2 – Star    (5-pointed rotational extrusion)
+  3 – WHU     (Westlake University logo: semicircular arch on top + W below)
 
 Usage:
     python flood_search_morph.py                # interactive animation
@@ -43,10 +44,10 @@ HEART_SCALE     = 2.0
 RECORD_EVERY    = 5
 ANIM_MS         = 40
 SURFACE_RES     = 32
-MAX_STEPS       = 6000
+MAX_STEPS       = 8000
 
-# Entrance inside the narrow bottom tip of the heart
-ENTRANCE = np.array([0.0, 0.0, -1.80])
+# Entrance inside the centre bar of the WHU logo (valid for all four shapes)
+ENTRANCE = np.array([0.0, 0.0, 0.0])
 
 _rng    = np.random.default_rng(42)
 INF_RANK = 9_999
@@ -59,8 +60,9 @@ _HS = HEART_SCALE    # short alias used in hot-path functions
 
 # Morph schedule: list of (trigger_step, new_boundary_id) pairs
 MORPH_SCHEDULE: list[tuple[int, int]] = [
-    (2000,  1),   # step X: Heart → Sphere
-    (4000, 2),   # step X: Sphere → Star
+    (2000, 0),   # WHU   → Heart
+    (4000, 1),   # Heart → Sphere
+    (6000, 2),   # Sphere → Star
 ]
 
 
@@ -71,10 +73,11 @@ MORPH_SCHEDULE: list[tuple[int, int]] = [
 BID_HEART  = 0
 BID_SPHERE = 1
 BID_STAR   = 2
-N_SHAPES   = 3
+BID_WHU    = 3
+N_SHAPES   = 4
 
-BOUNDARY_NAMES  = {0: "Heart", 1: "Sphere", 2: "Star"}
-BOUNDARY_COLORS = {0: "#cc2222", 1: "#2266dd", 2: "#22cc77"}
+BOUNDARY_NAMES  = {0: "Heart", 1: "Sphere", 2: "Star", 3: "WHU"}
+BOUNDARY_COLORS = {0: "#cc2222", 1: "#2266dd", 2: "#22cc77", 3: "#1a4fa0"}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -118,13 +121,90 @@ def inside_star_array(pts: np.ndarray) -> np.ndarray:
     return rn ** 2 + (z / _HS) ** 2 <= 1.0
 
 
+def inside_whu_array(pts: np.ndarray) -> np.ndarray:
+    """
+    Wuhan University (武汉大学) logo implicit function — 3-D slab.
+
+    The logo profile in the x-z plane (coordinates normalised by _HS) has
+    two clearly separated parts:
+
+      TOP  — one dome arch (wide shallow arc, zn ≥ 1.00)
+             Realised as an annular sector of a very large circle whose
+             centre is far below (zn = −1.5), so only the topmost sliver
+             appears above zn = 1.00 and reads as a gentle rainbow arch.
+
+                 xn ∈ [−0.88, +0.88],  zn ∈ [1.00, 1.26]
+
+      BOTTOM — W shape (two interlocked U-horseshoes, zn ≤ 0.90)
+             Three vertical bars (left / centre / right) form the upward
+             legs of the W.  Two lower semicircular thick rings connect
+             adjacent bar pairs at zn = cz = −0.10, creating the open
+             hollows that give the logo its characteristic look.
+
+                 bars: xn ∈ {[-1.00,-0.72], [-0.15,+0.15], [+0.72,+1.00]}
+                       zn ∈ [cz, 0.90]
+                 horseshoes: centres at xn = ±0.44, radius band [0.28, 0.57]
+                             zn ≤ cz  (lower semicircles only)
+
+    The centre bar is extended downward to zn = −1.01 (≈ z = −2.02) so
+    ENTRANCE = [0, 0, −1.8] (zn = −0.9) is always inside the shape.  ✓
+
+    The centre bar is also extended upward to zn = 1.02 so it overlaps
+    the arch base, keeping the overall shape connected for flood-fill.
+
+    All xz coordinates are normalised by _HS before the geometry tests.
+    """
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+    xn = x / _HS
+    zn = z / _HS
+
+    in_slab = np.abs(y) <= 0.25 * _HS
+
+    # ── TOP: dome arch — wide shallow arc (zn ≥ 1.00) ────────────────
+    # Circle centred at (xn=0, zn=−1.5); only the top sliver is kept.
+    # At xn=0: visible from zn=1.00 (inner circle) to zn=1.26 (outer).
+    # At xn=±0.88: both circles nearly coincide → arch tapers to edges.
+    r2_arch  = xn ** 2 + (zn + 1.50) ** 2
+    top_arch = (
+        (r2_arch >= 2.50 ** 2) & (r2_arch <= 2.76 ** 2)
+        & (zn >= 1.00)
+        & (np.abs(xn) <= 0.88)
+    )
+
+    # ── BOTTOM: W shape — two U-horseshoes + three vertical bars ──────
+    cz = -0.10   # zn where bars bottom out and horseshoe curves begin
+
+    # Three upward legs of the W (left / centre / right bars).
+    # Centre bar reaches down to zn = −1.01 to include ENTRANCE at zn = −0.9,
+    # and up to zn = 1.02 to touch the arch base (connectivity for flood-fill).
+    left_bar   = (xn >= -1.00) & (xn <= -0.72) & (zn >= cz)    & (zn <= 0.90)
+    right_bar  = (xn >=  0.72) & (xn <=  1.00) & (zn >= cz)    & (zn <= 0.90)
+    center_bar = (xn >= -0.15) & (xn <=  0.15) & (zn >= -1.01) & (zn <= 1.02)
+
+    # Left horseshoe: lower semicircle of an annular ring.
+    # Centre at (xn=−0.44, zn=cz).  Outer radius 0.57 reaches outer
+    # edge of left bar; inner radius 0.28 defines the U hollow.
+    r2_l   = (xn + 0.44) ** 2 + (zn - cz) ** 2
+    left_u  = (r2_l >= 0.28 ** 2) & (r2_l <= 0.57 ** 2) & (zn <= cz)
+
+    # Right horseshoe (mirror).
+    r2_r    = (xn - 0.44) ** 2 + (zn - cz) ** 2
+    right_u = (r2_r >= 0.28 ** 2) & (r2_r <= 0.57 ** 2) & (zn <= cz)
+
+    double_u = left_bar | center_bar | right_bar | left_u | right_u
+
+    return in_slab & (top_arch | double_u)
+
+
 def inside_for_bid(pts: np.ndarray, bid: int) -> np.ndarray:
     """Dispatch to the correct vectorised membership function for `bid`."""
     if bid == BID_HEART:
         return inside_heart_array(pts)
     if bid == BID_SPHERE:
         return inside_sphere_array(pts)
-    return inside_star_array(pts)
+    if bid == BID_STAR:
+        return inside_star_array(pts)
+    return inside_whu_array(pts)
 
 
 def inside_mixed(pts: np.ndarray, bids: np.ndarray) -> np.ndarray:
@@ -168,13 +248,32 @@ def sample_surface(bid: int, resolution: int = SURFACE_RES) -> tuple:
         sz = _HS * np.cos(vv)
         return sx.ravel(), sy.ravel(), sz.ravel()
 
-    # BID_STAR — parametric surface of the 5-pointed star extrusion
-    z_v = np.linspace(-_HS, _HS, resolution)
-    t_v = np.linspace(0, 2 * np.pi, resolution * 4)
-    zv, tv = np.meshgrid(z_v, t_v)
-    r_st = _HS * (0.7 + 0.3 * np.cos(5.0 * tv))
-    rr   = r_st * np.sqrt(np.maximum(0.0, 1.0 - (zv / _HS) ** 2))
-    return (rr * np.cos(tv)).ravel(), (rr * np.sin(tv)).ravel(), zv.ravel()
+    if bid == BID_STAR:
+        z_v = np.linspace(-_HS, _HS, resolution)
+        t_v = np.linspace(0, 2 * np.pi, resolution * 4)
+        zv, tv = np.meshgrid(z_v, t_v)
+        r_st = _HS * (0.7 + 0.3 * np.cos(5.0 * tv))
+        rr   = r_st * np.sqrt(np.maximum(0.0, 1.0 - (zv / _HS) ** 2))
+        return (rr * np.cos(tv)).ravel(), (rr * np.sin(tv)).ravel(), zv.ravel()
+
+    # BID_WHU — sample the front and back faces of the logo slab
+    res2 = resolution * 2
+    xs = np.linspace(-_HS * 1.15, _HS * 1.15, res2)
+    zs = np.linspace(-_HS * 1.05, _HS * 1.40, res2)
+    xx, zz = np.meshgrid(xs, zs)
+    flat_x = xx.ravel()
+    flat_z = zz.ravel()
+    y_front = np.full(flat_x.size,  0.249 * _HS)
+    y_back  = np.full(flat_x.size, -0.249 * _HS)
+    pts_f   = np.column_stack([flat_x, y_front, flat_z])
+    pts_b   = np.column_stack([flat_x, y_back,  flat_z])
+    mf      = inside_whu_array(pts_f)
+    mb      = inside_whu_array(pts_b)
+    return (
+        np.concatenate([flat_x[mf],  flat_x[mb]]),
+        np.concatenate([y_front[mf], y_back[mb]]),
+        np.concatenate([flat_z[mf],  flat_z[mb]]),
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -202,12 +301,12 @@ class Simulation:
         self.pos       = np.zeros((N, 3), dtype=float)
         self.rank      = np.full(N, INF_RANK, dtype=int)
         self.superior  = np.full(N, -1,       dtype=int)
-        self.agent_bid = np.zeros(N,           dtype=int)   # all start on BID_HEART
+        self.agent_bid = np.full(N, BID_WHU,   dtype=int)   # all start on BID_WHU
         self.step      = 0
         self.n         = 0
 
         self.morph_phase: int = 0
-        self.target_bid:  int = BID_HEART
+        self.target_bid:  int = BID_WHU
 
         self._deploy(entrance=True)    # agent-0 = permanent entrance marker
 
@@ -219,7 +318,7 @@ class Simulation:
             self.pos[i]      = ENTRANCE
             self.rank[i]     = 0
             self.superior[i] = 0
-            self.agent_bid[i] = BID_HEART
+            self.agent_bid[i] = BID_WHU
         else:
             # Spawn near entrance inside the *current target* boundary
             for _ in range(300):
@@ -534,7 +633,7 @@ def build_animation(
             c=BOUNDARY_COLORS[bid], alpha=0.06, s=0.6,
             depthshade=False, zorder=1,
         )
-        sc.set_visible(bid == BID_HEART)    # start showing heart
+        sc.set_visible(bid == BID_WHU)    # start showing WHU
         surf_scats[bid] = sc
 
     # ── Entrance marker ────────────────────────────────────────────────────
@@ -552,13 +651,6 @@ def build_animation(
         s=22, depthshade=True, zorder=5,
     )
 
-    # ── Colour bar ─────────────────────────────────────────────────────────
-    sm = cm.ScalarMappable(cmap="plasma", norm=plt.Normalize(0, vmax))
-    sm.set_array([])
-    cb = fig.colorbar(sm, ax=ax, shrink=0.55, pad=0.02, aspect=25)
-    cb.set_label("Rank  (hops from entrance)", color="white", fontsize=10)
-    cb.ax.yaxis.set_tick_params(color="white", labelsize=8)
-    plt.setp(cb.ax.yaxis.get_ticklabels(), color="white")
 
     # ── Axis style ─────────────────────────────────────────────────────────
     lim = _HS * 1.75
